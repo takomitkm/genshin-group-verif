@@ -51,14 +51,36 @@ interface WorkerReply {
     rid: number
 }
 
-export function createSqliteStore(path: string): StateStore {
+/**
+ * Upper bound for the whole graceful shutdown: draining accepted requests
+ * (worst case one busy_timeout wait of 5 s) plus the worker's close
+ * acknowledgement. Past this the worker is terminated and callers get an
+ * explicit error instead of hanging.
+ */
+const CLOSE_TIMEOUT_MS = 10_000
+
+export interface SqliteStoreOptions {
+    /**
+     * Test hooks. Production callers use the defaults: the shipped worker
+     * next to this module and the CLOSE_TIMEOUT_MS deadline.
+     */
+    workerFile?: string
+    closeTimeoutMs?: number
+}
+
+export function createSqliteStore(path: string, options: SqliteStoreOptions = {}): StateStore {
     if (path !== ':memory:') {
         mkdirSync(dirname(path), { recursive: true })
     }
 
-    const worker = new Worker(WORKER_FILE, { workerData: { path } })
+    const worker = new Worker(options.workerFile ?? WORKER_FILE, { workerData: { path } })
+    const closeTimeoutMs = options.closeTimeoutMs ?? CLOSE_TIMEOUT_MS
 
     let nextRid = 0
+    let closing = false
+    let workerExited = false
+    let closePromise: Promise<void> | undefined
+    let onCloseAck: ((acknowledged: boolean) => void) | undefined
     const pending = new Map<number, { resolve: (value: unknown) => void, reject: (err: Error) => void }>()
 
     /**
@@ -77,37 +99,120 @@ export function createSqliteStore(path: string): StateStore {
     })
     ready.catch(() => {}) // no unhandled rejection when the worker dies early
 
-    worker.on('message', (reply: WorkerReply) => {
-        const entry = pending.get(reply.rid)
+    function rejectAllPending(err: Error): void {
+        for (const entry of pending.values()) {
+            entry.reject(err)
+        }
+        pending.clear()
+    }
+
+    worker.on('message', (reply: WorkerReply | { closed?: boolean }) => {
+        if ('closed' in reply && reply.closed === true) {
+            onCloseAck?.(true)
+            return
+        }
+        const { rid } = reply as WorkerReply
+        const entry = pending.get(rid)
         if (entry === undefined) return
-        pending.delete(reply.rid)
-        if (reply.ok) {
-            entry.resolve(reply.result)
+        pending.delete(rid)
+        if ((reply as WorkerReply).ok) {
+            entry.resolve((reply as WorkerReply).result)
         } else {
-            entry.reject(new Error(reply.error ?? 'sqlite worker op failed'))
+            entry.reject(new Error((reply as WorkerReply).error ?? 'sqlite worker op failed'))
         }
     })
 
     worker.on('error', (err) => {
         // Worker-level failure (e.g. the database cannot be opened) rejects
         // every in-flight request instead of hanging them forever.
-        for (const entry of pending.values()) {
-            entry.reject(err)
-        }
-        pending.clear()
+        rejectAllPending(err instanceof Error ? err : new Error(String(err)))
+        onCloseAck?.(false)
     })
 
-    // The worker keeps the event loop alive on purpose: the store must stay
-    // usable while there are callers, and close() terminates it. (An unref'd
-    // worker would let the loop resolve while replies are still pending.)
+    worker.on('exit', (code) => {
+        // A worker can die without an 'error' event (process.exit, OOM kill,
+        // terminate()). Pending callers must observe that instead of awaiting
+        // a reply that can never arrive. Node delivers all messages posted
+        // before exit first, so a graceful close has already drained here.
+        // (worker.exitCode is not reliable across Node versions; track it.)
+        workerExited = true
+        rejectAllPending(new Error(`sqlite worker exited (code ${code})`))
+        onCloseAck?.(false)
+    })
 
     function call<T>(op: string, ...args: unknown[]): Promise<T> {
+        if (closing) {
+            return Promise.reject(new Error('sqlite store is closing'))
+        }
+        if (workerExited) {
+            return Promise.reject(new Error('sqlite worker exited'))
+        }
         return ready.then(() => new Promise<T>((resolve, reject) => {
             const rid = nextRid++
             pending.set(rid, { resolve: resolve as (value: unknown) => void, reject })
             const req: WorkerRequest = { op, rid, args }
-            worker.postMessage(req)
+            try {
+                worker.postMessage(req)
+            } catch (err) {
+                pending.delete(rid)
+                reject(err instanceof Error ? err : new Error(String(err)))
+            }
         }))
+    }
+
+    async function doClose(): Promise<void> {
+        // From here on new calls reject deterministically. Requests accepted
+        // before this line are already queued in the worker and will drain in
+        // FIFO order ahead of the close message below.
+        closing = true
+
+        // Bounded wait for schema readiness: a worker stuck before its ready
+        // message must not hang close() forever.
+        const readyState = await Promise.race([
+            ready.then(() => 'ready' as const).catch(() => 'failed' as const),
+            new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), closeTimeoutMs)),
+        ])
+        if (readyState !== 'ready' || workerExited) {
+            rejectAllPending(new Error('sqlite store closed before the worker became ready'))
+            await worker.terminate()
+            return
+        }
+
+        // Ask the worker to close the database. The message sits behind every
+        // already-accepted request in the worker's queue, so this both drains
+        // them and releases the database handle; {closed:true} is the ack.
+        const acknowledged = await new Promise<boolean>((resolve) => {
+            let settled = false
+            let timer: ReturnType<typeof setTimeout>
+            const finish = (ok: boolean): void => {
+                if (settled) return
+                settled = true
+                clearTimeout(timer)
+                onCloseAck = undefined
+                resolve(ok)
+            }
+            timer = setTimeout(() => finish(false), closeTimeoutMs)
+            onCloseAck = finish
+            try {
+                worker.postMessage({ op: 'close' })
+            } catch {
+                finish(false)
+            }
+        })
+
+        if (!acknowledged) {
+            // Deadline exceeded or the worker failed mid-shutdown: reject the
+            // remaining callers first so they observe the explicit error
+            // rather than the raw exit code, then force the worker down.
+            rejectAllPending(new Error('sqlite store closed while requests were still pending'))
+            await worker.terminate()
+            return
+        }
+
+        // The worker closed the database and exits once its loop empties;
+        // terminate() is an idempotent cleanup for the thread handle.
+        await worker.terminate()
+        rejectAllPending(new Error('sqlite store closed'))
     }
 
     return {
@@ -125,11 +230,11 @@ export function createSqliteStore(path: string): StateStore {
                 call<boolean>('session.updateLocation', id, loc, ttlMs),
             listAll: () => call<session[]>('session.listAll'),
         },
-        async close() {
-            // Wait for schema setup so a create→close round trip (tests,
-            // bootstrap) cannot race the worker's startup.
-            await ready.catch(() => {})
-            await worker.terminate()
+        close() {
+            // The StateStore contract makes close() idempotent: repeated calls
+            // share one shutdown and all resolve (or reject) together.
+            closePromise ??= doClose()
+            return closePromise
         },
     }
 }

@@ -219,6 +219,18 @@ const ops = {
 }
 
 port.on('message', (req) => {
+    // Graceful shutdown: the main thread posts this only after it has stopped
+    // accepting new requests, so every request ahead of it in the FIFO queue
+    // has already been answered. Close the database explicitly (WAL checkpoint
+    // + file handle release) and acknowledge. The worker's event loop then
+    // empties and the thread exits on its own.
+    if (req.op === 'close') {
+        clearInterval(sweepTimer)
+        db.close()
+        port.postMessage({ closed: true })
+        return
+    }
+
     let reply
     try {
         const fn = ops[req.op]
