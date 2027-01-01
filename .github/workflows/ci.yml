@@ -4,11 +4,24 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual escape hatch: once this file exists on the default branch, any branch
+  # can be exercised on demand with `gh workflow run ci.yml --ref <branch>`.
+  workflow_dispatch:
+
+# Nothing in this workflow needs write access — keep the default token read-only.
+permissions:
+  contents: read
+
+# A newer push to the same branch supersedes the previous run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     name: lint + test + build (node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
